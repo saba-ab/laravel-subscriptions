@@ -1,93 +1,256 @@
-# :package_description
+# Laravel Subscriptions
 
-[![Latest Version on Packagist](https://img.shields.io/packagist/v/:vendor_slug/:package_slug.svg?style=flat-square)](https://packagist.org/packages/:vendor_slug/:package_slug)
-[![GitHub Tests Action Status](https://img.shields.io/github/actions/workflow/status/:vendor_slug/:package_slug/run-tests.yml?branch=main&label=tests&style=flat-square)](https://github.com/:vendor_slug/:package_slug/actions?query=workflow%3Arun-tests+branch%3Amain)
-[![GitHub Code Style Action Status](https://img.shields.io/github/actions/workflow/status/:vendor_slug/:package_slug/fix-php-code-style-issues.yml?branch=main&label=code%20style&style=flat-square)](https://github.com/:vendor_slug/:package_slug/actions?query=workflow%3A"Fix+PHP+code+style+issues"+branch%3Amain)
-[![Total Downloads](https://img.shields.io/packagist/dt/:vendor_slug/:package_slug.svg?style=flat-square)](https://packagist.org/packages/:vendor_slug/:package_slug)
-<!--delete-->
----
-This repo can be used to scaffold a Laravel package. Follow these steps to get started:
+Subscription lifecycle and feature entitlement for Laravel SaaS applications. This package owns **state** (who has what, for how long, used how much) but not **money** (no payment provider integration in v1).
 
-1. Press the "Use this template" button at the top of this repo to create a new repo with the contents of this skeleton.
-2. Run "php ./configure.php" to run a script that will replace all placeholders throughout all the files.
-3. Have fun creating your package.
-4. If you need help creating a package, consider picking up our <a href="https://laravelpackage.training">Laravel Package Training</a> video course.
----
-<!--/delete-->
-This is where your description should go. Limit it to a paragraph or two. Consider adding a small example.
+## Features
 
-## Support us
+- Service-layer architecture (models are dumb data carriers)
+- Atomic, idempotent feature consumption with row-level locking
+- Real lifecycle state machine: `trialing`, `active`, `grace`, `paused`, `canceled`, `ended`
+- Immutable audit log of every state change
+- First-class addons with their own SKUs
+- Multiple parallel subscriptions per subscriber via slug
+- Feature taxonomy: `boolean`, `metered`, `quota` (+ `rate_limit` stub for v1.1)
+- Events catalog for future billing driver integration
+- Blade directives, middleware, and Gate integration
 
-[<img src="https://github-ads.s3.eu-central-1.amazonaws.com/:package_name.jpg?t=1" width="419px" />](https://spatie.be/github-ad-click/:package_name)
+## Requirements
 
-We invest a lot of resources into creating [best in class open source packages](https://spatie.be/open-source). You can support us by [buying one of our paid products](https://spatie.be/open-source/support-us).
-
-We highly appreciate you sending us a postcard from your hometown, mentioning which of our package(s) you are using. You'll find our address on [our contact page](https://spatie.be/about-us). We publish all received postcards on [our virtual postcard wall](https://spatie.be/open-source/postcards).
+- PHP ^8.3
+- Laravel ^11.0 or ^12.0
+- MySQL 8.0+ or PostgreSQL 14+
 
 ## Installation
 
-You can install the package via composer:
-
 ```bash
-composer require :vendor_slug/:package_slug
+composer require saba/laravel-subscriptions
 ```
 
-You can publish and run the migrations with:
+Publish and run migrations:
 
 ```bash
-php artisan vendor:publish --tag=":package_slug-migrations"
+php artisan vendor:publish --tag="subscriptions-migrations"
 php artisan migrate
 ```
 
-You can publish the config file with:
+Optionally publish the config:
 
 ```bash
-php artisan vendor:publish --tag=":package_slug-config"
+php artisan vendor:publish --tag="subscriptions-config"
 ```
 
-This is the contents of the published config file:
+## Configuration
+
+The config file (`config/subscriptions.php`) lets you customize table names, model classes, defaults, tick schedule, audit settings, and cache TTL.
+
+## Quick Start
+
+### 1. Prepare your User model
 
 ```php
-return [
-];
+use Saba\Subscriptions\Concerns\HasSubscriptions;
+use Saba\Subscriptions\Contracts\Subscribable;
+
+class User extends Authenticatable implements Subscribable
+{
+    use HasSubscriptions;
+}
 ```
 
-Optionally, you can publish the views using
+### 2. Define plans and features
+
+```php
+use Saba\Subscriptions\Models\Plan;
+use Saba\Subscriptions\Models\Feature;
+use Saba\Subscriptions\Models\PlanFeature;
+use Saba\Subscriptions\Enums\FeatureType;
+use Saba\Subscriptions\Enums\BillingInterval;
+
+$plan = Plan::create([
+    'slug' => 'pro',
+    'name' => 'Pro Plan',
+    'amount' => 2999, // cents
+    'currency' => 'USD',
+    'billing_interval' => BillingInterval::Month,
+    'billing_interval_count' => 1,
+    'trial_days' => 14,
+    'grace_days' => 3,
+]);
+
+$feature = Feature::create([
+    'slug' => 'api-calls',
+    'name' => 'API Calls',
+    'type' => FeatureType::Metered,
+]);
+
+PlanFeature::create([
+    'plan_id' => $plan->id,
+    'feature_id' => $feature->id,
+    'included_quantity' => 10000,
+]);
+```
+
+### 3. Subscribe a user
+
+```php
+// Via the trait (one-line proxy to the service layer)
+$subscription = $user->subscribeTo($plan);
+
+// Or via the service layer directly
+$subscription = app(SubscriptionManager::class)->subscribe($user, $plan);
+
+// Or via the facade
+$subscription = Subscriptions::subscribe($user, $plan);
+```
+
+### 4. Check entitlements
+
+```php
+// Can the user use a feature?
+$user->canUseFeature('api-calls');
+
+// Via Gate
+$user->can('feature.api-calls');
+
+// Via the resolver
+app(EntitlementResolver::class)->can($subscription, 'api-calls');
+```
+
+### 5. Consume features
+
+```php
+// Via the trait
+$result = $user->consume('api-calls', amount: 1, idempotencyKey: 'req-123');
+
+// Or via the service
+$result = app(FeatureConsumer::class)->consume($subscription, 'api-calls', 1, 'req-123');
+
+$result->success;      // true
+$result->deduplicated; // false (true if idempotency key was seen before)
+$result->remaining;    // 9999
+```
+
+## Working with Addons
+
+```php
+use Saba\Subscriptions\Models\Addon;
+use Saba\Subscriptions\Enums\AddonType;
+
+$addon = Addon::create([
+    'slug' => 'extra-api-calls',
+    'name' => 'Extra API Calls',
+    'type' => AddonType::Recurring,
+    'amount' => 999,
+]);
+
+// Attach to a subscription
+app(AddonManager::class)->attach($subscription, $addon);
+
+// Addon features are automatically merged into entitlement totals
+```
+
+## Lifecycle State Machine
+
+```
+(none) --subscribe(trial)--> trialing --renew--> active
+(none) --subscribe()-------> active
+
+active --renew----------> active
+active --cancel---------> canceled --tick(period_end)--> ended
+active --cancel(now)----> ended
+active --pause----------> paused --resume--> active
+active --changePlan-----> active
+active --tick(period_end, grace_days>0)--> grace --renew--> active
+active --tick(period_end, grace_days=0)--> ended
+
+trialing --renew--------> active
+trialing --tick(trial_end)--> ended
+trialing --cancel-------> canceled
+trialing --cancel(now)--> ended
+
+grace --tick(grace_end)--> ended
+canceled --uncancel-----> active
+paused --cancel(now)----> ended
+ended ----> (terminal, no transitions)
+```
+
+Every transition:
+- Runs inside a database transaction
+- Validates via `StateTransition::resolve()`
+- Writes an audit row
+- Dispatches an event after commit
+
+## Events
+
+All events are dispatched via `DB::afterCommit()`:
+
+| Event | Payload |
+|-------|---------|
+| `SubscriptionStarted` | subscription |
+| `SubscriptionRenewed` | subscription, previousPeriodEnd, newPeriodEnd |
+| `SubscriptionCanceled` | subscription, immediately |
+| `SubscriptionUncanceled` | subscription |
+| `SubscriptionPaused` | subscription |
+| `SubscriptionResumed` | subscription, pausedSeconds |
+| `SubscriptionEnded` | subscription, reason |
+| `SubscriptionPlanChanged` | subscription, previousPlan, newPlan |
+| `TrialEnded` | subscription, convertedToActive |
+| `GraceEntered` | subscription |
+| `GraceExpired` | subscription |
+| `FeatureConsumed` | subscription, feature, amount, consumption |
+| `AddonAttached` | subscription, addon, item |
+| `AddonDetached` | subscription, addon |
+
+## Blade Directives
+
+```blade
+@subscribed
+    You have an active subscription.
+@endsubscribed
+
+@subscribed('main')
+    You have a "main" subscription.
+@endsubscribed
+
+@feature('uploads')
+    You can upload files.
+@endfeature
+
+@notfeature('uploads')
+    Upgrade to upload files.
+@endnotfeature
+```
+
+## Middleware
+
+```php
+// Require any active subscription
+Route::middleware('subscription')->group(function () { ... });
+
+// Require subscription with specific slug
+Route::middleware('subscription:main')->group(function () { ... });
+
+// Require a specific feature
+Route::middleware('feature:uploads')->group(function () { ... });
+```
+
+## Scheduled Lifecycle Tick
+
+The `subs:tick` command processes lifecycle transitions (trial expiry, grace periods, cancellation windows). It's automatically scheduled hourly when `config('subscriptions.tick.enabled')` is true.
 
 ```bash
-php artisan vendor:publish --tag=":package_slug-views"
-```
-
-## Usage
-
-```php
-$:variable = new VendorName\Skeleton();
-echo $:variable->echoPhrase('Hello, VendorName!');
+php artisan subs:tick
+php artisan subs:tick --dry-run
 ```
 
 ## Testing
 
 ```bash
-composer test
+composer test          # Run tests
+composer analyse       # PHPStan level 8
+composer format        # Laravel Pint
 ```
-
-## Changelog
-
-Please see [CHANGELOG](CHANGELOG.md) for more information on what has changed recently.
-
-## Contributing
-
-Please see [CONTRIBUTING](CONTRIBUTING.md) for details.
-
-## Security Vulnerabilities
-
-Please review [our security policy](../../security/policy) on how to report security vulnerabilities.
-
-## Credits
-
-- [:author_name](https://github.com/:author_username)
-- [All Contributors](../../contributors)
 
 ## License
 
-The MIT License (MIT). Please see [License File](LICENSE.md) for more information.
+The MIT License (MIT). See [LICENSE.md](LICENSE.md).
